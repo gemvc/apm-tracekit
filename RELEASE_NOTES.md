@@ -1,6 +1,23 @@
 ![gemvc-tracekit](https://github.com/user-attachments/assets/cfe7e861-5c83-4d5b-b07e-dc71de94e1a8)
 # Release Notes
 
+## Version 2.2.0 - Shutdown Leak Fix, Universal Idempotent Flush & Static State Removal
+
+**Release Date:** 2026-12-03
+
+### Overview
+
+This release eliminates the per-request `register_shutdown_function()` memory leak, makes `flush()` close `rootSpan` across all runtimes with `$flushed` idempotency (leveraging `gemvc/apm-contracts` `1.6.0`), and removes the static `$currentInstance` registry from `TraceKitProvider` and `TraceKitModel`.
+
+### Key Changes
+
+- **Removed `register_shutdown_function()` Leak** - Requests no longer register shutdown closures that retain `$this` and `Request` objects in long-running workers (Swoole/OpenSwoole/CLI).
+- **Idempotent Universal `flush()`** - `flush()` closes `rootSpan` across all runtimes (Swoole, PHP-FPM, Apache, Nginx, CLI), uses `$this->flushed` / `isFlushed()` from `AbstractApm` 1.6.0 to prevent duplicate flushes, and uses cached `AbstractApm::isSwooleRuntime()`.
+- **Removed Static `$currentInstance`** - Eliminated `private static $currentInstance`, `getCurrentInstance()`, and `clearCurrentInstance()` from `TraceKitProvider` and `TraceKitModel`.
+- **Requires `gemvc/apm-contracts: ^1.6.0`**.
+
+---
+
 ## Version 2.1.2 - Swoole Root Span Fix
 
 **Release Date:** 2026-01-27

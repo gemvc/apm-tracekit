@@ -16,9 +16,15 @@ class TraceKitModelTest extends TestCase
         unset($_ENV['TRACEKIT_TRACE_RESPONSE'], $_ENV['TRACEKIT_TRACE_DB_QUERY']);
         unset($_ENV['TRACEKIT_TRACE_REQUEST_BODY']);
         unset($_ENV['APM_NAME'], $_ENV['APM_ENABLED'], $_ENV['APM_SAMPLE_RATE']);
-        
-        // Clear static instance
-        TraceKitModel::clearCurrentInstance();
+
+        \Gemvc\Core\Apm\AbstractApm::setBatchTransport(null);
+        $abstractRef = new \ReflectionClass(\Gemvc\Core\Apm\AbstractApm::class);
+        $batchedProp = $abstractRef->getProperty('batchedTraces');
+        $batchedProp->setAccessible(true);
+        $batchedProp->setValue(null, []);
+        $lastSendProp = $abstractRef->getProperty('lastBatchSendTime');
+        $lastSendProp->setAccessible(true);
+        $lastSendProp->setValue(null, null);
         
         parent::tearDown();
     }
@@ -173,25 +179,42 @@ class TraceKitModelTest extends TestCase
         $this->assertEquals($span['trace_id'], $traceId);
     }
     
-    public function testGetCurrentInstance(): void
+    public function testStaticCurrentInstanceAndShutdownHandlerAreRemoved(): void
     {
-        $_ENV['TRACEKIT_API_KEY'] = 'test-api-key';
-        
-        $model = new TraceKitModel();
-        
-        $this->assertSame($model, TraceKitModel::getCurrentInstance());
+        $reflection = new \ReflectionClass(TraceKitModel::class);
+
+        $this->assertFalse($reflection->hasProperty('currentInstance'));
+        $this->assertFalse($reflection->hasMethod('getCurrentInstance'));
+        $this->assertFalse($reflection->hasMethod('clearCurrentInstance'));
+        $this->assertFalse($reflection->hasMethod('flushOnShutdown'));
     }
-    
-    public function testClearCurrentInstance(): void
+
+    public function testFlushClosesRootSpanAcrossAllRuntimesAndIsIdempotent(): void
     {
         $_ENV['TRACEKIT_API_KEY'] = 'test-api-key';
-        
-        $model = new TraceKitModel();
-        $this->assertSame($model, TraceKitModel::getCurrentInstance());
-        
-        TraceKitModel::clearCurrentInstance();
-        
-        $this->assertNull(TraceKitModel::getCurrentInstance());
+        $_ENV['APM_NAME'] = 'TraceKit';
+
+        $request = new MockRequest('GET', '/status');
+        $request->_http_response_code = 200;
+
+        $model = new TraceKitModel($request);
+        $this->assertFalse($model->isFlushed());
+
+        $model->flush();
+        $this->assertTrue($model->isFlushed());
+
+        $abstractRef = new \ReflectionClass(\Gemvc\Core\Apm\AbstractApm::class);
+        $batchedProp = $abstractRef->getProperty('batchedTraces');
+        $batchedProp->setAccessible(true);
+        $batched = $batchedProp->getValue();
+
+        $this->assertIsArray($batched);
+        $this->assertArrayHasKey('TraceKit', $batched);
+        $this->assertCount(1, $batched['TraceKit']);
+
+        // Second flush is idempotent
+        $model->flush();
+        $this->assertCount(1, $batchedProp->getValue()['TraceKit']);
     }
     
     public function testDetermineStatusFromHttpCode(): void

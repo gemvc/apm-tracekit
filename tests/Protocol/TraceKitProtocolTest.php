@@ -14,6 +14,12 @@ use Gemvc\Core\Apm\Providers\TraceKit\Tests\Helpers\MockRequest;
  */
 class TraceKitProtocolTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        ApmFactory::resetCache();
+    }
+
     protected function tearDown(): void
     {
         // Clean up environment variables
@@ -21,7 +27,7 @@ class TraceKitProtocolTest extends TestCase
         unset($_ENV['TRACEKIT_API_KEY'], $_ENV['TRACEKIT_SERVICE_NAME']);
         unset($_ENV['TRACEKIT_ENABLED'], $_ENV['TRACEKIT_SAMPLE_RATE']);
         
-        TraceKitProvider::clearCurrentInstance();
+        ApmFactory::resetCache();
         
         parent::tearDown();
     }

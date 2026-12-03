@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-03
+
+### Fixed
+- **Removed `register_shutdown_function()` Memory Leak** - Removed per-request `register_shutdown_function()` registration and `flushOnShutdown()` from `TraceKitProvider` and `TraceKitModel`, preventing closure/request retention leaks in long-running runtimes (OpenSwoole, Swoole, CLI workers).
+- **Universal Root Span Closure in `flush()`** - `flush()` now closes `rootSpan` across **all** runtimes (Swoole, PHP-FPM, Apache, Nginx, CLI) using `$request->_http_response_code` (with fallback to `http_response_code()` and `200`), guarded by `AbstractApm`'s `$flushed` flag for idempotent flushes.
+
+### Changed
+- **Removed Static `$currentInstance` Registry** - Removed `private static $currentInstance`, `getCurrentInstance()`, and `clearCurrentInstance()` from `TraceKitProvider` and `TraceKitModel` to eliminate cross-request static state retention.
+- **Cached Runtime Detection** - Uses `AbstractApm::isSwooleRuntime()` from `gemvc/apm-contracts` `^1.6.0`.
+- **Dependency Update** - Updated `gemvc/apm-contracts` requirement to `^1.6.0`.
+
+---
+
 ## [2.1.2] - 2026-01-27
 
 ### Fixed

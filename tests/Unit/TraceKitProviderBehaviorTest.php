@@ -16,7 +16,6 @@ class TraceKitProviderBehaviorTest extends TestCase
     {
         unset($_ENV['TRACEKIT_API_KEY'], $_ENV['APM_API_KEY']);
         unset($_ENV['TRACEKIT_SAMPLE_RATE'], $_ENV['TRACEKIT_ENABLED']);
-        TraceKitProvider::clearCurrentInstance();
         parent::tearDown();
     }
     

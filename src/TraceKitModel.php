@@ -21,14 +21,6 @@ use Gemvc\Helper\ProjectHelper;
  */
 class TraceKitModel extends AbstractApm
 {
-    /**
-     * Static registry to store the current active TraceKitModel instance
-     * This allows backward compatibility with getCurrentInstance()
-     * 
-     * @var TraceKitModel|null
-     */
-    private static ?TraceKitModel $currentInstance = null;
-    
     // TraceKit-specific configuration
     private string $apiKey;
     private string $serviceName;
@@ -89,9 +81,6 @@ class TraceKitModel extends AbstractApm
      */
     public function __construct(?\Gemvc\Http\Request $request = null, array $config = [])
     {
-        // Register this instance as the current active instance (for backward compatibility)
-        self::$currentInstance = $this;
-        
         // Call parent constructor which loads configuration from environment variables
         parent::__construct($request, $config);
         
@@ -204,29 +193,6 @@ class TraceKitModel extends AbstractApm
         }
         
         return $envConfig;
-    }
-    
-    /**
-     * Get the current active TraceKitModel instance
-     * 
-     * This is used by Controller and UniversalQueryExecuter to get the same instance
-     * that was created by ApiService, ensuring all spans share the same traceId
-     * 
-     * @return TraceKitModel|null The current active instance or null if not set
-     */
-    public static function getCurrentInstance(): ?TraceKitModel
-    {
-        return self::$currentInstance;
-    }
-    
-    /**
-     * Clear the current active instance (called on flush)
-     * 
-     * @return void
-     */
-    public static function clearCurrentInstance(): void
-    {
-        self::$currentInstance = null;
     }
     
     /**
@@ -345,64 +311,10 @@ class TraceKitModel extends AbstractApm
             if (ProjectHelper::isDevEnvironment() && !defined('PHPUNIT_TEST')) {
                 error_log("TraceKit: Root span started - Trace ID: " . substr($traceId, 0, 16) . "...");
             }
-            
-            // Register shutdown function to flush traces after response is sent
-            register_shutdown_function(function() {
-                $this->flushOnShutdown();
-            });
         } catch (\Throwable $e) {
             // Silently fail - don't let TraceKit break the application
             if (ProjectHelper::isDevEnvironment()) {
                 error_log("TraceKit: Failed to initialize root trace: " . $e->getMessage() . " in " . $e->getFile() . ":" . $e->getLine());
-            }
-        }
-    }
-    
-    /**
-     * Flush traces on shutdown (called by register_shutdown_function)
-     * 
-     * Ensures all batched traces are sent immediately on shutdown using
-     * AbstractApm's forceSendBatch() method.
-     * 
-     * @return void
-     */
-    private function flushOnShutdown(): void
-    {
-        if (empty($this->rootSpan)) {
-            if (ProjectHelper::isDevEnvironment() && !defined('PHPUNIT_TEST')) {
-                error_log("TraceKit: Flush skipped - rootSpan is empty");
-            }
-            return;
-        }
-        
-        try {
-            // Ensure HTTP response is sent first (for Apache/Nginx with PHP-FPM)
-            if (function_exists('fastcgi_finish_request')) {
-                fastcgi_finish_request();
-            }
-            
-            // Get response status code if available
-            $statusCodeRaw = http_response_code();
-            $statusCode = is_int($statusCodeRaw) ? $statusCodeRaw : 200;
-            
-            if (ProjectHelper::isDevEnvironment() && !defined('PHPUNIT_TEST')) {
-                error_log("TraceKit: Flushing trace on shutdown - Status: " . $statusCode);
-            }
-            
-            // End root span with final status
-            $this->endSpan($this->rootSpan, [
-                'http.status_code' => $statusCode,
-            ], self::determineStatusFromHttpCode($statusCode));
-            
-            // Flush (adds trace to batch queue)
-            $this->flush();
-            
-            // Force send all batched traces immediately on shutdown
-            $this->forceSendBatch();
-        } catch (\Throwable $e) {
-            // Silently fail - don't let TraceKit break the application
-            if (ProjectHelper::isDevEnvironment()) {
-                error_log("TraceKit: Failed to flush traces on shutdown: " . $e->getMessage() . " in " . $e->getFile() . ":" . $e->getLine());
             }
         }
     }
@@ -793,20 +705,58 @@ class TraceKitModel extends AbstractApm
      */
     public function flush(): void
     {
-        if (!$this->isEnabled() || empty($this->spans) || $this->traceId === null) {
+        if ($this->flushed || !$this->isEnabled() || empty($this->spans) || $this->traceId === null) {
             if (!defined('PHPUNIT_TEST')) {
-                error_log("TraceKit: Flush skipped - enabled: " . ($this->isEnabled() ? 'yes' : 'no') . ", spans: " . count($this->spans) . ", traceId: " . ($this->traceId ?? 'null'));
+                error_log("TraceKit: Flush skipped - flushed: " . ($this->flushed ? 'yes' : 'no') . ", enabled: " . ($this->isEnabled() ? 'yes' : 'no') . ", spans: " . count($this->spans) . ", traceId: " . ($this->traceId ?? 'null'));
             }
             return;
         }
+
+        $this->flushed = true;
         
         try {
+            // Explicitly end the root span before building payload across all runtimes
+            if (!empty($this->rootSpan)) {
+                try {
+                    $rootSpanId = $this->getSpanIdFromSpanData($this->rootSpan);
+                    $rootSpanIndex = $rootSpanId !== null ? $this->findSpanIndexById($rootSpanId) : null;
+                    $alreadyEnded = $rootSpanIndex !== null && ($this->spans[$rootSpanIndex]['end_time'] ?? null) !== null;
+
+                    if (!$alreadyEnded) {
+                        $statusCode = 200;
+                        if ($this->request !== null && property_exists($this->request, '_http_response_code')) {
+                            /** @var mixed $codeRaw */
+                            $codeRaw = $this->request->_http_response_code;
+                            if (is_int($codeRaw)) {
+                                $statusCode = $codeRaw;
+                            }
+                        } else {
+                            $statusCodeRaw = http_response_code();
+                            if (is_int($statusCodeRaw)) {
+                                $statusCode = $statusCodeRaw;
+                            }
+                        }
+                        $this->endSpan(
+                            $this->rootSpan,
+                            ['http.status_code' => $statusCode],
+                            self::determineStatusFromHttpCode($statusCode)
+                        );
+                    }
+                } catch (\Throwable $e) {
+                    if (ProjectHelper::isDevEnvironment()) {
+                        error_log("TraceKit: Failed to end root span in flush: " . $e->getMessage());
+                    }
+                }
+                $this->rootSpan = [];
+            }
+
             // Build trace payload
             $payload = $this->buildTracePayload();
             
             if (empty($payload)) {
                 // Clear spans even if payload is empty
                 $this->spans = [];
+                $this->spanStack = [];
                 $this->traceId = null;
                 return;
             }
@@ -816,13 +766,16 @@ class TraceKitModel extends AbstractApm
             
             // Check if batch should be sent (time-based, uses APM_SEND_INTERVAL from base class)
             $this->sendBatchIfNeeded();
+
+            // In Swoole: force send batch immediately since sendBatchIfNeeded() skips in Swoole
+            if (self::isSwooleRuntime()) {
+                $this->forceSendBatch();
+            }
             
             // Clear spans for next trace
             $this->spans = [];
+            $this->spanStack = [];
             $this->traceId = null;
-            
-            // Clear current instance after flush (new request will create new instance)
-            self::clearCurrentInstance();
         } catch (\Throwable $e) {
             // Graceful degradation - log error but don't break application
             error_log("TraceKit: Failed to flush traces: " . $e->getMessage() . " in " . $e->getFile() . ":" . $e->getLine());

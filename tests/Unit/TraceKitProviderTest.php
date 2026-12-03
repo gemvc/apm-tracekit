@@ -16,9 +16,15 @@ class TraceKitProviderTest extends TestCase
         unset($_ENV['TRACEKIT_TRACE_RESPONSE'], $_ENV['TRACEKIT_TRACE_DB_QUERY']);
         unset($_ENV['TRACEKIT_TRACE_REQUEST_BODY']);
         unset($_ENV['APM_NAME'], $_ENV['APM_ENABLED'], $_ENV['APM_SAMPLE_RATE']);
-        
-        // Clear static instance
-        TraceKitProvider::clearCurrentInstance();
+
+        \Gemvc\Core\Apm\AbstractApm::setBatchTransport(null);
+        $abstractRef = new \ReflectionClass(\Gemvc\Core\Apm\AbstractApm::class);
+        $batchedProp = $abstractRef->getProperty('batchedTraces');
+        $batchedProp->setAccessible(true);
+        $batchedProp->setValue(null, []);
+        $lastSendProp = $abstractRef->getProperty('lastBatchSendTime');
+        $lastSendProp->setAccessible(true);
+        $lastSendProp->setValue(null, null);
         
         parent::tearDown();
     }
@@ -256,25 +262,58 @@ class TraceKitProviderTest extends TestCase
         $this->assertEquals($span['trace_id'], $traceId);
     }
     
-    public function testGetCurrentInstance(): void
+    public function testStaticCurrentInstanceAndShutdownHandlerAreRemoved(): void
     {
-        $_ENV['TRACEKIT_API_KEY'] = 'test-api-key';
-        
-        $provider = new TraceKitProvider();
-        
-        $this->assertSame($provider, TraceKitProvider::getCurrentInstance());
+        $reflection = new \ReflectionClass(TraceKitProvider::class);
+
+        $this->assertFalse($reflection->hasProperty('currentInstance'));
+        $this->assertFalse($reflection->hasMethod('getCurrentInstance'));
+        $this->assertFalse($reflection->hasMethod('clearCurrentInstance'));
+        $this->assertFalse($reflection->hasMethod('flushOnShutdown'));
     }
-    
-    public function testClearCurrentInstance(): void
+
+    public function testFlushClosesRootSpanAcrossAllRuntimesAndIsIdempotent(): void
     {
         $_ENV['TRACEKIT_API_KEY'] = 'test-api-key';
-        
-        $provider = new TraceKitProvider();
-        $this->assertSame($provider, TraceKitProvider::getCurrentInstance());
-        
-        TraceKitProvider::clearCurrentInstance();
-        
-        $this->assertNull(TraceKitProvider::getCurrentInstance());
+        $_ENV['APM_NAME'] = 'TraceKit';
+
+        $request = new MockRequest('GET', '/health');
+        $request->_http_response_code = 201;
+
+        $provider = new TraceKitProvider($request);
+        $this->assertFalse($provider->isFlushed());
+
+        // First flush should end rootSpan (even in non-Swoole CLI/FPM runtime) and queue 1 trace
+        $provider->flush();
+        $this->assertTrue($provider->isFlushed());
+
+        $abstractRef = new \ReflectionClass(\Gemvc\Core\Apm\AbstractApm::class);
+        $batchedProp = $abstractRef->getProperty('batchedTraces');
+        $batchedProp->setAccessible(true);
+        $batched = $batchedProp->getValue();
+
+        $this->assertIsArray($batched);
+        $this->assertArrayHasKey('TraceKit', $batched);
+        $this->assertCount(1, $batched['TraceKit']);
+
+        // Verify the root span was ended and included in the OTLP payload with status code 201
+        $spans = $batched['TraceKit'][0]['resourceSpans'][0]['scopeSpans'][0]['spans'] ?? [];
+        $this->assertCount(1, $spans);
+        $this->assertSame('http-request', $spans[0]['name']);
+
+        $statusCodeAttr = null;
+        foreach ($spans[0]['attributes'] ?? [] as $attr) {
+            if (($attr['key'] ?? null) === 'http.status_code') {
+                $statusCodeAttr = $attr['value']['stringValue'] ?? null;
+                break;
+            }
+        }
+        $this->assertSame('201', $statusCodeAttr);
+
+        // Second flush must be idempotent (no additional traces queued)
+        $provider->flush();
+        $batchedAfterSecondFlush = $batchedProp->getValue();
+        $this->assertCount(1, $batchedAfterSecondFlush['TraceKit']);
     }
     
     public function testStartTrace(): void

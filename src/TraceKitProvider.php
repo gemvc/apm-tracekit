@@ -17,14 +17,6 @@ use Gemvc\Helper\ProjectHelper;
  */
 class TraceKitProvider extends AbstractApm
 {
-    /**
-     * Static registry to store the current active TraceKitProvider instance
-     * This allows backward compatibility with getCurrentInstance()
-     * 
-     * @var TraceKitProvider|null
-     */
-    private static ?TraceKitProvider $currentInstance = null;
-    
     // TraceKit-specific configuration
     private string $apiKey;
     private string $serviceName;
@@ -73,9 +65,6 @@ class TraceKitProvider extends AbstractApm
      */
     public function __construct(?\Gemvc\Http\Request $request = null, array $config = [])
     {
-        // Register this instance as the current active instance (for backward compatibility)
-        self::$currentInstance = $this;
-        
         // Call parent constructor which loads configuration from environment variables
         parent::__construct($request, $config);
     }
@@ -186,26 +175,6 @@ class TraceKitProvider extends AbstractApm
         }
         
         return $envConfig;
-    }
-    
-    /**
-     * Get the current active TraceKitProvider instance (for backward compatibility)
-     * 
-     * @return TraceKitProvider|null The current active instance or null if not set
-     */
-    public static function getCurrentInstance(): ?TraceKitProvider
-    {
-        return self::$currentInstance;
-    }
-    
-    /**
-     * Clear the current active instance (called on flush)
-     * 
-     * @return void
-     */
-    public static function clearCurrentInstance(): void
-    {
-        self::$currentInstance = null;
     }
     
     /**
@@ -331,11 +300,6 @@ class TraceKitProvider extends AbstractApm
             if (ProjectHelper::isDevEnvironment()) {
                 error_log("TraceKit: Root span started - Trace ID: " . substr($traceId, 0, 16) . "...");
             }
-            
-            // Register shutdown function to flush traces after response is sent
-            register_shutdown_function(function() {
-                $this->flushOnShutdown();
-            });
         } catch (\Throwable $e) {
             // Silently fail - don't let TraceKit break the application
             if (ProjectHelper::isDevEnvironment()) {
@@ -352,55 +316,6 @@ class TraceKitProvider extends AbstractApm
     public function isEnabled(): bool
     {
         return $this->enabled && !empty($this->apiKey);
-    }
-    
-    /**
-     * Flush traces on shutdown (called by register_shutdown_function)
-     * 
-     * Ensures all batched traces are sent immediately on shutdown using
-     * AbstractApm's forceSendBatch() method.
-     * 
-     * @return void
-     */
-    private function flushOnShutdown(): void
-    {
-        if (empty($this->rootSpan)) {
-            if (ProjectHelper::isDevEnvironment() && !defined('PHPUNIT_TEST')) {
-                error_log("TraceKit: Flush skipped - rootSpan is empty");
-            }
-            return;
-        }
-        
-        try {
-            // Ensure HTTP response is sent first (for Apache/Nginx with PHP-FPM)
-            if (function_exists('fastcgi_finish_request')) {
-                fastcgi_finish_request();
-            }
-            
-            // Get response status code if available
-            $statusCodeRaw = http_response_code();
-            $statusCode = is_int($statusCodeRaw) ? $statusCodeRaw : 200;
-            
-            if (ProjectHelper::isDevEnvironment() && !defined('PHPUNIT_TEST')) {
-                error_log("TraceKit: Flushing trace on shutdown - Status: " . $statusCode);
-            }
-            
-            // End root span with final status
-            $this->endSpan($this->rootSpan, [
-                'http.status_code' => $statusCode,
-            ], self::determineStatusFromHttpCode($statusCode));
-            
-            // Flush (adds trace to batch queue)
-            $this->flush();
-            
-            // Force send all batched traces immediately on shutdown
-            $this->forceSendBatch();
-        } catch (\Throwable $e) {
-            // Silently fail - don't let TraceKit break the application
-            if (ProjectHelper::isDevEnvironment()) {
-                error_log("TraceKit: Failed to flush traces on shutdown: " . $e->getMessage() . " in " . $e->getFile() . ":" . $e->getLine());
-            }
-        }
     }
     
     // ==========================================
@@ -714,88 +629,96 @@ class TraceKitProvider extends AbstractApm
      */
     public function flush(): void
     {
-        if (!$this->isEnabled() || empty($this->spans) || $this->traceId === null) {
+        if ($this->flushed || !$this->isEnabled() || empty($this->spans) || $this->traceId === null) {
             return;
         }
+
+        $this->flushed = true;
         
         try {
-            // In Swoole environment, explicitly end the root span before building payload.
-            // PHP's register_shutdown_function is not request-scoped in Swoole workers,
-            // so flushOnShutdown() is not guaranteed to run per HTTP request.
-            // That means the root span would otherwise never get end_time and duration,
-            // and requests without child spans (e.g. Index/index with no DB calls)
-            // would produce an empty payload (Spans=0).
-            $isSwoole = extension_loaded('openswoole') || extension_loaded('swoole');
-            if ($isSwoole && !empty($this->rootSpan)) {
+            // Explicitly end the root span before building payload across all runtimes
+            // (Swoole, PHP-FPM, Apache, Nginx, CLI) so rootSpan always has end_time and duration.
+            if (!empty($this->rootSpan)) {
                 try {
-                    $statusCode = 200;
-                    if ($this->request !== null && property_exists($this->request, '_http_response_code')) {
-                        /** @var mixed $codeRaw */
-                        $codeRaw = $this->request->_http_response_code;
-                        if (is_int($codeRaw)) {
-                            $statusCode = $codeRaw;
+                    $rootSpanId = $this->getSpanIdFromSpanData($this->rootSpan);
+                    $rootSpanIndex = $rootSpanId !== null ? $this->findSpanIndexById($rootSpanId) : null;
+                    $alreadyEnded = $rootSpanIndex !== null && ($this->spans[$rootSpanIndex]['end_time'] ?? null) !== null;
+
+                    if (!$alreadyEnded) {
+                        $statusCode = 200;
+                        if ($this->request !== null && property_exists($this->request, '_http_response_code')) {
+                            /** @var mixed $codeRaw */
+                            $codeRaw = $this->request->_http_response_code;
+                            if (is_int($codeRaw)) {
+                                $statusCode = $codeRaw;
+                            }
+                        } else {
+                            $statusCodeRaw = http_response_code();
+                            if (is_int($statusCodeRaw)) {
+                                $statusCode = $statusCodeRaw;
+                            }
                         }
+                        $this->endSpan(
+                            $this->rootSpan,
+                            ['http.status_code' => $statusCode],
+                            self::determineStatusFromHttpCode($statusCode)
+                        );
                     }
-                    $this->endSpan(
-                        $this->rootSpan,
-                        ['http.status_code' => $statusCode],
-                        self::determineStatusFromHttpCode($statusCode)
-                    );
                 } catch (\Throwable $e) {
                     if (ProjectHelper::isDevEnvironment()) {
-                        error_log("TraceKit: Failed to end root span in flush (Swoole): " . $e->getMessage());
+                        error_log("TraceKit: Failed to end root span in flush: " . $e->getMessage());
                     }
                 }
+                $this->rootSpan = [];
             }
 
             // Build trace payload
             $payload = $this->buildTracePayload();
             
             // Debug logging (dev environment only)
-            $resourceSpans = $payload['resourceSpans'] ?? null;
-            $hasResourceSpans = is_array($resourceSpans) && !empty($resourceSpans);
-            $resourceSpansCount = $hasResourceSpans ? count($resourceSpans) : 0;
-            $spansCount = 0;
-            if ($hasResourceSpans && isset($resourceSpans[0]) && is_array($resourceSpans[0])) {
-                /** @var array<string, mixed> $firstResourceSpan */
-                $firstResourceSpan = $resourceSpans[0];
-                if (isset($firstResourceSpan['scopeSpans']) && is_array($firstResourceSpan['scopeSpans']) && isset($firstResourceSpan['scopeSpans'][0]) && is_array($firstResourceSpan['scopeSpans'][0])) {
-                    /** @var array<string, mixed> $firstScopeSpan */
-                    $firstScopeSpan = $firstResourceSpan['scopeSpans'][0];
-                    if (isset($firstScopeSpan['spans']) && is_array($firstScopeSpan['spans'])) {
-                        $spansCount = count($firstScopeSpan['spans']);
-                    }
-                }
-            }
-            $serviceName = null;
-            if ($hasResourceSpans && isset($resourceSpans[0]) && is_array($resourceSpans[0])) {
-                /** @var array<string, mixed> $firstResourceSpan */
-                $firstResourceSpan = $resourceSpans[0];
-                $resource = $firstResourceSpan['resource'] ?? null;
-                if (is_array($resource) && isset($resource['attributes']) && is_array($resource['attributes'])) {
-                    /** @var array<int, array<string, mixed>> $attributes */
-                    $attributes = $resource['attributes'];
-                    foreach ($attributes as $attr) {
-                        /** @var array<string, mixed> $attr */
-                        if (($attr['key'] ?? null) === 'service.name') {
-                            $value = $attr['value'] ?? null;
-                            if (is_array($value) && isset($value['stringValue']) && is_string($value['stringValue'])) {
-                                $serviceName = $value['stringValue'];
-                            }
-                            break;
+            if (ProjectHelper::isDevEnvironment()) {
+                $resourceSpans = $payload['resourceSpans'] ?? null;
+                $hasResourceSpans = is_array($resourceSpans) && !empty($resourceSpans);
+                $spansCount = 0;
+                if ($hasResourceSpans && isset($resourceSpans[0]) && is_array($resourceSpans[0])) {
+                    /** @var array<string, mixed> $firstResourceSpan */
+                    $firstResourceSpan = $resourceSpans[0];
+                    if (isset($firstResourceSpan['scopeSpans']) && is_array($firstResourceSpan['scopeSpans']) && isset($firstResourceSpan['scopeSpans'][0]) && is_array($firstResourceSpan['scopeSpans'][0])) {
+                        /** @var array<string, mixed> $firstScopeSpan */
+                        $firstScopeSpan = $firstResourceSpan['scopeSpans'][0];
+                        if (isset($firstScopeSpan['spans']) && is_array($firstScopeSpan['spans'])) {
+                            $spansCount = count($firstScopeSpan['spans']);
                         }
                     }
                 }
-            }
-            if (ProjectHelper::isDevEnvironment()) {
+                $serviceName = null;
+                if ($hasResourceSpans && isset($resourceSpans[0]) && is_array($resourceSpans[0])) {
+                    /** @var array<string, mixed> $firstResourceSpan */
+                    $firstResourceSpan = $resourceSpans[0];
+                    $resource = $firstResourceSpan['resource'] ?? null;
+                    if (is_array($resource) && isset($resource['attributes']) && is_array($resource['attributes'])) {
+                        /** @var array<int, array<string, mixed>> $attributes */
+                        $attributes = $resource['attributes'];
+                        foreach ($attributes as $attr) {
+                            /** @var array<string, mixed> $attr */
+                            if (($attr['key'] ?? null) === 'service.name') {
+                                $value = $attr['value'] ?? null;
+                                if (is_array($value) && isset($value['stringValue']) && is_string($value['stringValue'])) {
+                                    $serviceName = $value['stringValue'];
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
                 $serviceNameStr = is_string($serviceName) ? $serviceName : 'null';
                 error_log("DEBUG TRACE PAYLOAD: Empty=" . (empty($payload)?'yes':'no') . ", Spans=" . $spansCount . ", ServiceName=" . $serviceNameStr);
             }
-            // #endregion
             
             if (empty($payload)) {
                 // Clear spans even if payload is empty
                 $this->spans = [];
+                $this->spanStack = [];
                 $this->traceId = null;
                 return;
             }
@@ -807,8 +730,7 @@ class TraceKitProvider extends AbstractApm
             $this->sendBatchIfNeeded();
 
             // In Swoole: force send batch immediately since sendBatchIfNeeded() skips in Swoole
-            $isSwoole = extension_loaded('openswoole') || extension_loaded('swoole');
-            if ($isSwoole) {
+            if (self::isSwooleRuntime()) {
                 if (ProjectHelper::isDevEnvironment()) {
                     error_log("DEBUG FLUSH: Swoole detected, forcing batch send");
                 }
@@ -817,10 +739,8 @@ class TraceKitProvider extends AbstractApm
             
             // Clear spans for next trace
             $this->spans = [];
+            $this->spanStack = [];
             $this->traceId = null;
-            
-            // Clear current instance after flush
-            self::clearCurrentInstance();
         } catch (\Throwable $e) {
             // Graceful degradation
             if (ProjectHelper::isDevEnvironment()) {

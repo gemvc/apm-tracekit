@@ -15,8 +15,6 @@ class TraceKitProviderIntegrationTest extends TestCase
         unset($_ENV['TRACEKIT_ENABLED'], $_ENV['TRACEKIT_SAMPLE_RATE']);
         unset($_ENV['APM_NAME'], $_ENV['APM_ENABLED']);
         
-        TraceKitProvider::clearCurrentInstance();
-        
         parent::tearDown();
     }
     
