@@ -10,7 +10,7 @@ use Gemvc\Helper\ProjectHelper;
  * This is the TraceKit-specific implementation of the APM interface.
  * It extends AbstractApm and provides TraceKit-specific functionality:
  * - OpenTelemetry OTLP JSON format
- * - Batch trace sending via AbstractApm's batching system (synchronous ApiCall)
+ * - Batch trace sending via AbstractApm's batching system (AsyncApiCall fire-and-forget)
  * - Simple span tracking with stack-based context
  * 
  * @package Gemvc\Core\Apm\Providers\TraceKit
@@ -29,6 +29,9 @@ class TraceKitProvider extends AbstractApm
     // Current trace data
     /** @var array<int, array<string, mixed>> */
     private array $spans = [];
+
+    // Whether the request root trace was sampled (false prevents orphan child spans)
+    private bool $rootTraceSampled = true;
     
     /**
      * Valid span kinds for validation (cached for performance)
@@ -290,11 +293,14 @@ class TraceKitProvider extends AbstractApm
             $this->rootSpan = $this->startTrace('http-request', $rootAttributes);
             
             if (empty($this->rootSpan)) {
+                $this->rootTraceSampled = false;
                 if (ProjectHelper::isDevEnvironment()) {
                     error_log("TraceKit: Failed to start trace (sampling or error)");
                 }
                 return;
             }
+
+            $this->rootTraceSampled = true;
             
             $traceId = is_string($this->rootSpan['trace_id'] ?? null) ? $this->rootSpan['trace_id'] : 'N/A';
             if (ProjectHelper::isDevEnvironment()) {
@@ -334,7 +340,7 @@ class TraceKitProvider extends AbstractApm
             return $config['api_key'];
         }
         
-        $envKey = $_ENV['TRACEKIT_API_KEY'] ?? null;
+        $envKey = $_ENV['TRACEKIT_API_KEY'] ?? $_ENV['APM_API_KEY'] ?? null;
         return is_string($envKey) ? $envKey : '';
     }
     
@@ -432,11 +438,13 @@ class TraceKitProvider extends AbstractApm
             return [];
         }
         
-        // Check sampling (unless this is a forced sample, which startSpan doesn't support)
-        // Child spans inherit the sampling decision from the root trace
-        // If no root trace exists, we need to check sampling
-        // However, if we have a request, the root span should have been created already
-        // So we only check sampling if there's no root span AND no request (standalone span)
+        // Child spans inherit the sampling decision from the root trace.
+        // If a request root trace was not sampled, skip creating orphan child spans.
+        if ($this->request !== null && !$this->rootTraceSampled) {
+            return [];
+        }
+
+        // For standalone spans (no request, no root span), evaluate sampling directly
         if (empty($this->rootSpan) && $this->request === null && !$this->shouldSample(false)) {
             return [];
         }
@@ -504,6 +512,11 @@ class TraceKitProvider extends AbstractApm
             if ($spanIndex === null) {
                 return;
             }
+
+            // Guard against ending the same span twice (avoids corrupting duration/stack)
+            if (($this->spans[$spanIndex]['end_time'] ?? null) !== null) {
+                return;
+            }
             
             // Get end time
             $endTime = $this->getMicrotime();
@@ -532,8 +545,8 @@ class TraceKitProvider extends AbstractApm
                 $this->spans[$spanIndex]['status'] = self::STATUS_OK;
             }
             
-            // Pop from stack (detach from context)
-            $this->popSpan();
+            // Remove this exact span from stack (safe even for out-of-order span completion)
+            $this->popSpanById($spanId);
         } catch (\Throwable $e) {
             // Graceful degradation
             error_log("TraceKit: Failed to end span: " . $e->getMessage());
@@ -723,6 +736,16 @@ class TraceKitProvider extends AbstractApm
                 return;
             }
             
+            // Register stateless batch flusher for worker/process shutdown (no $this capture)
+            if (method_exists($this, 'registerBatchFlusher')) {
+                $serviceNameForBatch = $this->serviceName;
+                $this->registerBatchFlusher(
+                    $this->getBatchEndpoint(),
+                    $this->getBatchHeaders(),
+                    static fn(array $traces): array => self::combineOtlpTraces($traces, $serviceNameForBatch)
+                );
+            }
+
             // Add trace to batch queue (uses AbstractApm's batching system)
             $this->addTraceToBatch($payload);
             
@@ -775,13 +798,20 @@ class TraceKitProvider extends AbstractApm
     }
     
     /**
-     * Pop span from stack (detach from context)
+     * Remove a specific span from the stack by ID (searching from top down).
+     * Safe for out-of-order span completion without corrupting parent context.
      * 
-     * @return array<string, mixed>|null
+     * @param string $spanId
+     * @return void
      */
-    private function popSpan(): ?array
+    private function popSpanById(string $spanId): void
     {
-        return array_pop($this->spanStack);
+        for ($i = count($this->spanStack) - 1; $i >= 0; $i--) {
+            if (($this->spanStack[$i]['span_id'] ?? null) === $spanId) {
+                array_splice($this->spanStack, $i, 1);
+                return;
+            }
+        }
     }
     
     /**
@@ -1174,6 +1204,18 @@ class TraceKitProvider extends AbstractApm
      */
     protected function buildBatchPayload(array $traces): array
     {
+        return self::combineOtlpTraces($traces, $this->serviceName);
+    }
+
+    /**
+     * Stateless helper to combine multiple OTLP trace payloads into a single batch payload.
+     *
+     * @param array<int, array<string, mixed>> $traces Array of trace payloads
+     * @param string $serviceName Service name for OTLP resource attributes
+     * @return array<string, mixed> Combined batch payload in OTLP format
+     */
+    private static function combineOtlpTraces(array $traces, string $serviceName): array
+    {
         if (empty($traces)) {
             return [];
         }
@@ -1223,7 +1265,7 @@ class TraceKitProvider extends AbstractApm
                             [
                                 'key' => 'service.name',
                                 'value' => [
-                                    'stringValue' => $this->serviceName
+                                    'stringValue' => $serviceName
                                 ]
                             ]
                         ]

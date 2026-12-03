@@ -434,5 +434,64 @@ class TraceKitProviderTest extends TestCase
         
         $this->assertTrue($provider->shouldTraceRequestBody());
     }
+
+    public function testLoadApiKeyFallsBackToApmApiKeyEnv(): void
+    {
+        unset($_ENV['TRACEKIT_API_KEY']);
+        $_ENV['APM_API_KEY'] = 'unified-apm-key';
+
+        $provider = new TraceKitProvider();
+
+        $this->assertTrue($provider->isEnabled());
+    }
+
+    public function testUnsampledRequestDoesNotCreateOrphanChildSpans(): void
+    {
+        $_ENV['TRACEKIT_API_KEY'] = 'test-api-key';
+        $_ENV['APM_SAMPLE_RATE'] = '0.0';
+
+        $request = new MockRequest('GET', '/unsampled');
+        $provider = new TraceKitProvider($request);
+
+        $childSpan = $provider->startSpan('database-query', ['db.operation' => 'SELECT']);
+
+        $this->assertEmpty($childSpan);
+        $this->assertNull($provider->getTraceId());
+    }
+
+    public function testOutOfOrderEndSpanPreservesSpanStack(): void
+    {
+        $_ENV['TRACEKIT_API_KEY'] = 'test-api-key';
+
+        $request = new MockRequest('GET', '/out-of-order');
+        $provider = new TraceKitProvider($request);
+
+        $spanA = $provider->startSpan('span-a');
+        $spanB = $provider->startSpan('span-b');
+
+        // End spanA BEFORE spanB (out-of-order)
+        $provider->endSpan($spanA);
+        // Duplicate endSpan on spanA must not pop spanB or rootSpan
+        $provider->endSpan($spanA);
+
+        // spanB must still be the active span on top of the stack
+        $spanC = $provider->startSpan('span-c');
+
+        $reflection = new \ReflectionClass($provider);
+        $spansProp = $reflection->getProperty('spans');
+        $spansProp->setAccessible(true);
+        $spans = $spansProp->getValue($provider);
+
+        $spanCData = null;
+        foreach ($spans as $s) {
+            if (($s['span_id'] ?? null) === $spanC['span_id']) {
+                $spanCData = $s;
+                break;
+            }
+        }
+
+        $this->assertNotNull($spanCData);
+        $this->assertSame($spanB['span_id'], $spanCData['parent_span_id']);
+    }
 }
 
