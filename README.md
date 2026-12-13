@@ -331,9 +331,7 @@ Main provider class implementing `ApmInterface` (used by `ApmFactory`):
 - `flush(): void` - Add traces to batch queue (batches are sent automatically every `APM_SEND_INTERVAL` seconds)
 - `getTraceId(): ?string` - Get current trace ID (inherited from `AbstractApm`)
 
-**Static Methods:**
-- `getCurrentInstance(): ?TraceKitProvider` - Get the current active instance
-- `clearCurrentInstance(): void` - Clear the current active instance
+`getCurrentInstance()` and `clearCurrentInstance()` were removed in 2.2.0. Do not call them.
 
 **Note:** `TraceKitModel` is an alternative implementation with additional methods like `addEvent()`, `getSampleRate()`, `getSampleRatePercent()`, and `getActiveSpan()`.
 
@@ -349,7 +347,7 @@ Client-side integration class implementing `ApmToolkitInterface`:
 - `getAlertsSummary(): JsonResponse` - Get alerts overview
 - `createWebhook(string $name, string $url, array $events, bool $enabled): JsonResponse` - Create webhook
 
-For complete API documentation, see the [GEMVC APM Contracts README](vendor/gemvc/apm-contracts/README.md).
+For complete API documentation, see [gemvc/apm-contracts](https://github.com/gemvc/apm-contracts).
 
 ## 🔄 Related Packages
 
@@ -412,7 +410,7 @@ MIT License - see [LICENSE](LICENSE) file for details.
 
 ## 👥 Contributing
 
-Contributions are welcome! Please see the [GEMVC APM Contracts README](vendor/gemvc/apm-contracts/README.md) for information about the APM provider architecture.
+Contributions are welcome. See [gemvc/apm-contracts](https://github.com/gemvc/apm-contracts) for the provider architecture.
 
 ## Credits
 
